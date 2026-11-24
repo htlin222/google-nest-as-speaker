@@ -1,7 +1,7 @@
 # Nest Player Product and Technical Specification
 
 - **Status:** v0.2.0 implementation; Cloudflare extension remains proposed
-- **Last updated:** 2026-11-03
+- **Last updated:** 2026-11-22
 - **Target platform:** macOS 14 or later
 - **Primary Cast target:** Google Nest Mini and Google Cast audio groups
 
@@ -10,6 +10,18 @@
 Nest Player is a native macOS media player that plays media locally while
 simultaneously sending its audio track to a Google Cast speaker on the same
 local network.
+
+The output picker also supports connected Core Audio devices, including Bluetooth
+speakers and headphones. AVPlayer is pinned to the chosen device's persistent UID;
+the app never changes the macOS default output. This mode uses its own playback
+clock and gain, keeps the local video muted, and stops if the selected device
+disconnects. Website audio uses a retained relay-only helper session without a
+Cast connection. Existing playlist, transport, timer and phone controls apply.
+Output changes preserve the active track, fractional position and playing/paused
+intent. Native routing reuses the current player item. Cross-Cast loads include
+the initial position and autoplay intent; paused sessions must not time out simply
+because playback has not been resumed. Native startup seeks while muted before
+playing, including positions below five seconds and near the end of a track.
 
 For video, the Mac displays the picture while the Cast device plays the audio.
 Mac audio is muted by default to avoid duplicate sound, but the user can enable

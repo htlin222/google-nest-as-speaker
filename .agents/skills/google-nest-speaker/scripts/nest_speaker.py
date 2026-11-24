@@ -534,6 +534,7 @@ def play_media(args: argparse.Namespace) -> int:
                 emit(args, "resolving", f"Loading {website_name(args.source)}…", site=website_name(args.source))
                 online = resolve_in_child(args.source, args.browser, cancel)
                 with OnlineRelay(online, cache_root(), cancel) as relay:
+                    relay.validate_audio()
                     info = cast.cast_info
                     media_url = relay.url("audio", local_ip_for_peer(str(info.host), int(info.port)))
                     cast.media_controller.play_media(
@@ -763,6 +764,7 @@ class NestPlayerService:
         self.cast_device: str | None = None
         self.browser = None
         self.playback_thread: threading.Thread | None = None
+        self.playback_output = "cast"
         self.stop_event = threading.Event()
         self.generation = 0
         self.closed = False
@@ -859,7 +861,7 @@ class NestPlayerService:
             self.stop_event.set()
             thread = self.playback_thread
             cast = self.cast
-        if remote and cast is not None and thread is not None:
+        if remote and self.playback_output == "cast" and cast is not None and thread is not None:
             with contextlib.suppress(Exception):
                 cast.media_controller.stop()
         if thread is not None and thread is not threading.current_thread():
@@ -878,6 +880,7 @@ class NestPlayerService:
         with self.state_lock:
             self.generation = generation
             self.stop_event = stop_event
+            self.playback_output = str(request.get("output") or "cast")
             thread = threading.Thread(
                 target=self.playback_worker,
                 args=(request, generation, stop_event),
@@ -897,11 +900,14 @@ class NestPlayerService:
             self.emit(name, generation=generation, **fields)
 
         try:
+            relay_only = request.get("output") == "device"
             device = str(request.get("device") or DEFAULT_DEVICE)
             host = str(request["host"]) if request.get("host") else None
             timeout = float(request.get("timeout", 10))
-            cast = self.ensure_cast(device, host, timeout)
             source_value = str(request["source"])
+            if relay_only and not website_name(source_value):
+                raise CliError("Device relay sessions require a YouTube or Bilibili video URL")
+            cast = None if relay_only else self.ensure_cast(device, host, timeout)
             title = str(request.get("title") or Path(source_value).stem)
 
             with contextlib.ExitStack() as stack:
@@ -920,9 +926,16 @@ class NestPlayerService:
                     if stop_event.is_set():
                         return
                     relay = stack.enter_context(OnlineRelay(online, cache_root(), stop_event))
-                    info = cast.cast_info
-                    local_ip = local_ip_for_peer(str(info.host), int(info.port))
-                    media_url = relay.url("audio", local_ip)
+                    try:
+                        relay.validate_audio()
+                    except OnlineError:
+                        self.resolved_online.pop(cache_key, None)
+                        raise
+                    if cast is None:
+                        media_url = relay.url("audio")
+                    else:
+                        info = cast.cast_info
+                        media_url = relay.url("audio", local_ip_for_peer(str(info.host), int(info.port)))
                     content_type = online["audio"]["contentType"]
                     title = str(online["title"])
                     event(
@@ -930,6 +943,11 @@ class NestPlayerService:
                         localAudioURL=relay.url("audio"), localVideoURL=relay.url("video"),
                         site=online.get("site"),
                     )
+                    if relay_only:
+                        # AVPlayer owns the playback clock. Keep its HTTP URLs
+                        # alive through pause/seek until the native owner stops.
+                        stop_event.wait()
+                        return
                 elif is_media_url(source_value):
                     media_url = source_value
                     if request.get("nativeMedia") is True:
@@ -962,8 +980,12 @@ class NestPlayerService:
                     observer = MediaProtocolTrace(lambda message: event("diagnostic", message=message))
                     cast.socket_client.register_handler(observer)
                     stack.callback(cast.socket_client.unregister_handler, observer)
-                controller.play_media(media_url, content_type, title=title, stream_type=STREAM_TYPE_BUFFERED)
-                self.monitor_owned_playback(controller, media_url, generation, stop_event, float(request.get("startTimeout", 30)))
+                autoplay = request.get("autoplay") is not False
+                start_at = max(0, float(request.get("startAt", 0)))
+                controller.play_media(media_url, content_type, title=title, stream_type=STREAM_TYPE_BUFFERED,
+                                      current_time=start_at, autoplay=autoplay)
+                self.monitor_owned_playback(controller, media_url, generation, stop_event, float(request.get("startTimeout", 30)),
+                                            start_paused=not autoplay)
         except OnlineError as error:
             if not stop_event.is_set():
                 event(
@@ -985,6 +1007,8 @@ class NestPlayerService:
         generation: int,
         stop_event: threading.Event,
         start_timeout: float,
+        *,
+        start_paused: bool = False,
     ) -> None:
         deadline = time.monotonic() + start_timeout
         owned_session: int | None = None
@@ -1011,7 +1035,7 @@ class NestPlayerService:
                         currentTime=status.current_time, duration=status.duration,
                     )
                     last_state = state
-                if state == "PLAYING":
+                if state == "PLAYING" or (start_paused and state == "PAUSED"):
                     started = True
                 if started and now - last_progress >= 1:
                     self.emit(

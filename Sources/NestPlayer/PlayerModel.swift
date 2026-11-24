@@ -42,6 +42,8 @@ final class PlayerModel {
     var duration = 0.0
     var volume = 50.0
     var localAudioEnabled = false
+    var audioOutputs: [AudioOutputDevice] = []
+    var audioOutputUID = UserDefaults.standard.string(forKey: "audioOutputUID")
     var repeatMode: RepeatMode {
         get { library.current.repeatMode }
         set {
@@ -75,12 +77,18 @@ final class PlayerModel {
     @ObservationIgnored private var volumeTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var localAudioPlayer: AVPlayer?
+    @ObservationIgnored private var devicePlayer: DeviceAudioPlayer?
+    @ObservationIgnored private var outputMonitor: AudioOutputMonitor?
+    @ObservationIgnored private var castVolume = 50.0
+    @ObservationIgnored private var deviceVolume = 100.0
     @ObservationIgnored private var onlineAudioURL: URL?
     @ObservationIgnored private var browserSessions: [String: String] = [:]
     @ObservationIgnored private var folderTask: Task<FolderScan, any Error>?
     @ObservationIgnored private var fileAccess: FileAccessStore?
     /// Seconds to seek to once the given playback generation reports PLAYING.
     @ObservationIgnored private var pendingResume: (generation: Int, seconds: Double)?
+    @ObservationIgnored private var deviceStart: (generation: Int, seconds: Double, autoplay: Bool)?
+    @ObservationIgnored private var playbackAutoplay = true
     @ObservationIgnored private var lastResumeSave = Date.distantPast
     @ObservationIgnored private var sleepDeadline: Date?
     @ObservationIgnored private var alarmTask: Task<Void, Never>?
@@ -189,6 +197,14 @@ final class PlayerModel {
         createdBackend?.setEventHandler { [weak self] message in
             Task { @MainActor in self?.consume(message) }
         }
+        refreshAudioOutputs()
+        if usesDeviceOutput {
+            volume = deviceVolume
+            if startupError == nil { statusDetail = selectedAudioOutput == nil ? "Reconnect the selected audio device" : "Ready to play on \(outputName)" }
+        }
+        outputMonitor = AudioOutputMonitor { [weak self] in
+            Task { @MainActor in self?.refreshAudioOutputs() }
+        }
     }
 
     var selectedTrack: Track? {
@@ -203,10 +219,80 @@ final class PlayerModel {
         devices.first { $0.name == selectedDeviceName }
     }
 
+    var usesDeviceOutput: Bool { audioOutputUID != nil }
+    var activeAudioOutputUID: String? { devicePlayer?.player.audioOutputDeviceUniqueID }
+    var selectedAudioOutput: AudioOutputDevice? { audioOutputs.first { $0.id == audioOutputUID } }
+    var outputName: String { usesDeviceOutput ? (selectedAudioOutput?.name ?? "Disconnected audio device") : selectedDeviceName }
+    var outputSelection: String { audioOutputUID.map { "audio:" + $0 } ?? "cast:" + selectedDeviceName }
+
+    func selectAudioOutput(named name: String) throws {
+        let device = try AudioOutputDevice.matching(name, in: audioOutputs)
+        selectOutput("audio:" + device.id)
+    }
+
+    func selectOutput(_ selection: String) {
+        guard selection != outputSelection else { return }
+        let targetAudio = selection.hasPrefix("audio:") ? audioOutputs.first { $0.id == String(selection.dropFirst(6)) } : nil
+        guard selection.hasPrefix("cast:") || targetAudio != nil else { return }
+        let playingTrack = hasSession ? activeTrack : nil
+        let seconds = pendingResume?.seconds ?? deviceStart?.seconds ?? currentTime
+        let position = seconds.isFinite ? max(seconds, 0) : 0
+        let playingDuration = duration
+        let autoplay = phase == .paused ? false : playbackAutoplay
+        if usesDeviceOutput, hasSession, let targetAudio {
+            do { try devicePlayer?.selectOutput(targetAudio) }
+            catch { statusDetail = error.localizedDescription; return }
+            audioOutputUID = targetAudio.id
+            saveOutputPreference()
+            if let playingTrack { recordResume(playingTrack.id, at: position, persist: true) }
+            statusDetail = phase == .paused ? "Playback paused on \(outputName)" : "Playing on \(outputName)"
+            return
+        }
+        if hasSession { stop() }
+        volumeTask?.cancel()
+        if fadeOriginalVolume != nil { restoreFadedVolume(); clearSleepTimer() }
+        if usesDeviceOutput { deviceVolume = volume } else { castVolume = volume }
+        if selection.hasPrefix("audio:") {
+            audioOutputUID = String(selection.dropFirst(6))
+        } else if selection.hasPrefix("cast:") {
+            audioOutputUID = nil
+            selectDevice(String(selection.dropFirst(5)))
+        } else { return }
+        saveOutputPreference()
+        volume = usesDeviceOutput ? deviceVolume : castVolume
+        configureLocalPlayer(for: selectedTrack)
+        statusDetail = "Ready to play on \(outputName)"
+        if let playingTrack {
+            selectedTrackID = playingTrack.id
+            currentTime = position
+            recordResume(playingTrack.id, at: position, persist: true)
+            requestPlayback(of: playingTrack, startAt: position, autoplay: autoplay)
+            if duration == 0 { duration = playingDuration }
+        }
+    }
+
+    private func saveOutputPreference() {
+        #if DEBUG
+        if isDocumentationPreview { return }
+        #endif
+        UserDefaults.standard.set(audioOutputUID, forKey: "audioOutputUID")
+    }
+
+    func refreshAudioOutputs() {
+        audioOutputs = AudioOutputDevice.available()
+        if usesDeviceOutput, hasSession {
+            if selectedAudioOutput == nil { finishDevicePlayback(error: "The selected audio device disconnected. Reconnect it and press Play.") }
+            else { _ = devicePlayer?.checkDevice() }
+        }
+    }
+
     var canPlay: Bool {
         #if DEBUG
         if isDocumentationPreview { return selectedTrack != nil && selectedDevice != nil }
         #endif
+        if usesDeviceOutput {
+            return selectedTrack != nil && selectedAudioOutput != nil && (selectedTrack?.url.isFileURL == true || backend != nil)
+        }
         return selectedTrack != nil && selectedDevice != nil && backend != nil
     }
     var canTogglePlayback: Bool {
@@ -227,9 +313,10 @@ final class PlayerModel {
     }
 
     func refreshDevices() {
+        refreshAudioOutputs()
         guard let backend, !isDiscovering else { return }
         isDiscovering = true
-        if !hasSession && devices.isEmpty {
+        if !usesDeviceOutput && !hasSession && devices.isEmpty {
             phase = .discovering
             statusDetail = "Finding Google Cast speakers…"
         }
@@ -249,12 +336,13 @@ final class PlayerModel {
                    let preferred = devices.first(where: { $0.type == "audio" }) ?? devices.first {
                     selectedDeviceName = preferred.name
                 }
-                if !hasSession {
+                if !hasSession && !usesDeviceOutput {
                     phase = .idle
-                    statusDetail = devices.isEmpty ? "No Cast speakers found" : "Ready to cast to \(selectedDeviceName)"
+                    statusDetail = devices.isEmpty ? "Choose an audio output" : "Ready to cast to \(selectedDeviceName)"
                 }
             } catch {
-                if !hasSession { fail(error) }
+                if usesDeviceOutput { return }
+                if !hasSession && !usesDeviceOutput { fail(error) }
                 else { statusDetail = "Speaker refresh failed: \(error.localizedDescription)" }
             }
         }
@@ -262,6 +350,9 @@ final class PlayerModel {
 
     func selectDevice(_ name: String) {
         selectedDeviceName = name
+        #if DEBUG
+        if isDocumentationPreview { return }
+        #endif
         UserDefaults.standard.set(name, forKey: "selectedDevice")
     }
 
@@ -506,7 +597,7 @@ final class PlayerModel {
             return
         }
         guard canPlay else {
-            statusDetail = "Alarm \(time) skipped · no Cast speaker available"
+            statusDetail = "Alarm \(time) skipped · no output device available"
             return
         }
         selectedTrackID = first.id
@@ -624,18 +715,22 @@ final class PlayerModel {
     }
 
     func pause() {
+        playbackAutoplay = false
         if let activeTrack { recordResume(activeTrack.id, at: currentTime, persist: true) }
         sendControl("pause", targetPhase: .paused, detail: "Playback paused")
     }
-    func resume() { sendControl("resume", targetPhase: .playing, detail: "Casting to \(selectedDeviceName)") }
+    func resume() { playbackAutoplay = true; sendControl("resume", targetPhase: .playing, detail: "Playing on \(outputName)") }
 
     func stop() {
         if let activeTrack { recordResume(activeTrack.id, at: currentTime, persist: true) }
         pendingResume = nil
+        deviceStart = nil
         authenticationRequest = nil
         generation += 1
         let stoppedGeneration = generation
         transitionTask?.cancel()
+        devicePlayer?.stop()
+        devicePlayer = nil
         #if APP_STORE
         nativeMediaServer?.close()
         nativeMediaServer = nil
@@ -663,6 +758,7 @@ final class PlayerModel {
     func seek(to seconds: Double) {
         let bounded = min(max(seconds, 0), duration)
         currentTime = bounded
+        devicePlayer?.seek(to: bounded)
         localPlayer?.seek(to: CMTime(seconds: bounded, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         localAudioPlayer?.seek(to: CMTime(seconds: bounded, preferredTimescale: 600))
         sendControl("seek", fields: ["seconds": .number(bounded)])
@@ -681,21 +777,28 @@ final class PlayerModel {
     private func applyVolume(_ newValue: Double) {
         volume = min(max(newValue, 0), 100)
         volumeTask?.cancel()
+        if usesDeviceOutput {
+            deviceVolume = volume
+            devicePlayer?.setVolume(volume)
+            return
+        }
         let requested = Int(volume.rounded())
+        let device = selectedDeviceName
         volumeTask = Task {
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled, let backend else { return }
             do {
                 let response = try await backend.request("volume", fields: [
-                    "device": .string(selectedDeviceName),
+                    "device": .string(device),
                     "level": .integer(requested),
                 ])
-                if let actual = response.volume { volume = Double(actual) }
+                if !usesDeviceOutput, selectedDeviceName == device, let actual = response.volume { volume = Double(actual) }
             } catch { statusDetail = error.localizedDescription }
         }
     }
 
     func setLocalAudioEnabled(_ enabled: Bool) {
+        guard !usesDeviceOutput else { return }
         localAudioEnabled = enabled
         localPlayer?.isMuted = onlineAudioURL != nil || !enabled
         if enabled, localAudioPlayer == nil, let onlineAudioURL {
@@ -722,6 +825,9 @@ final class PlayerModel {
         folderTask?.cancel()
         localPlayer?.pause()
         localAudioPlayer?.pause()
+        devicePlayer?.stop()
+        devicePlayer = nil
+        outputMonitor = nil
         backend?.shutdown()
         #if APP_STORE
         nativeMediaServer?.close()
@@ -730,12 +836,127 @@ final class PlayerModel {
         fileAccess?.close()
     }
 
-    private func requestPlayback(of track: Track, startAt: Double = 0, browserOverride: String? = nil) {
+    private func requestDevicePlayback(of track: Track, startAt: Double, autoplay: Bool, browserOverride: String?) {
+        guard selectedAudioOutput != nil else {
+            fail(DeviceAudioError.unavailable(outputName))
+            return
+        }
+        generation += 1
+        let requestedGeneration = generation
+        transitionTask?.cancel()
+        devicePlayer?.stop()
+        devicePlayer = nil
+        authenticationRequest = nil
+        pendingResume = nil
+        deviceStart = (requestedGeneration, startAt, autoplay)
+        playbackAutoplay = autoplay
+        hasSession = true
+        activeTrack = track
+        currentTime = startAt
+        duration = 0
+        configureLocalPlayer(for: track)
+        phase = .connecting
+        statusDetail = "Opening \(track.title) on \(outputName)"
+        recordResume(track.id, at: startAt, persist: true)
+        transitionTask = Task {
+            do {
+                if let backend {
+                    _ = try await backend.request("stop", fields: ["generation": .integer(requestedGeneration)])
+                }
+                try Task.checkCancellation()
+                guard generation == requestedGeneration else { return }
+                if track.url.isFileURL {
+                    let url = try fileAccess?.readableURL(for: track.url) ?? track.url
+                    startDevicePlayer(url: url, generation: requestedGeneration)
+                } else {
+                    guard let backend else { throw CastBackendError.missingHelper }
+                    var fields: [String: JSONValue] = [
+                        "generation": .integer(requestedGeneration), "output": .string("device"),
+                        "source": .string(track.source), "title": .string(track.title),
+                    ]
+                    if let browser = browserOverride ?? browserSessions[MediaLinks.site(for: track.url) ?? ""] {
+                        fields["browser"] = .string(browser)
+                    }
+                    _ = try await backend.request("play", fields: fields)
+                }
+            } catch {
+                guard generation == requestedGeneration, !Task.isCancelled else { return }
+                finishDevicePlayback(error: error.localizedDescription)
+            }
+        }
+    }
+
+    private func startDevicePlayer(url: URL, generation requestedGeneration: Int) {
+        guard generation == requestedGeneration, hasSession, let device = selectedAudioOutput else { return }
+        let start = deviceStart
+        do {
+            let player = try DeviceAudioPlayer(url: url, device: device, volume: volume) { [weak self] event in
+                guard let self, self.generation == requestedGeneration, self.hasSession, self.usesDeviceOutput else { return }
+                switch event {
+                case .playing:
+                    self.playbackAutoplay = true
+                    self.phase = .playing
+                    self.statusDetail = "Playing on \(self.outputName)"
+                    self.localPlayer?.play()
+                case .paused: self.playbackAutoplay = false; self.phase = .paused; self.localPlayer?.pause()
+                case .waiting: self.phase = .connecting
+                case .progress(let time, let duration):
+                    self.currentTime = time
+                    if duration > 0 { self.duration = duration }
+                    self.synchronizeLocalPlayer(to: time)
+                    if self.pendingResume == nil, let track = self.activeTrack { self.recordResume(track.id, at: time) }
+                case .finished: self.finishDevicePlayback()
+                case .failed(let message): self.finishDevicePlayback(error: message)
+                }
+            }
+            devicePlayer?.stop()
+            devicePlayer = player
+            deviceStart = nil
+            player.start(at: start?.seconds ?? currentTime, autoplay: start?.autoplay ?? playbackAutoplay)
+        } catch { finishDevicePlayback(error: error.localizedDescription) }
+    }
+
+    private func finishDevicePlayback(error: String? = nil) {
+        let finished = activeTrack
+        generation += 1
+        let stoppedGeneration = generation
+        transitionTask?.cancel()
+        pendingResume = nil
+        deviceStart = nil
+        devicePlayer?.stop()
+        devicePlayer = nil
+        localPlayer?.pause()
+        hasSession = false
+        activeTrack = nil
+        if let backend {
+            Task { _ = try? await backend.request("stop", fields: ["generation": .integer(stoppedGeneration)]) }
+        }
+        if let error {
+            phase = .failed(error)
+            statusDetail = error
+            if let finished { recordResume(finished.id, at: currentTime, persist: true) }
+        } else {
+            phase = .idle
+            currentTime = 0
+            statusDetail = "Finished \(finished?.title ?? "track")"
+            if let finished {
+                recordResume(finished.id, at: 0, persist: true)
+                if sleepTimer == .endOfTrack { finishSleepTimer() } else { playNext(after: finished) }
+            }
+        }
+    }
+
+    private func requestPlayback(of track: Track, startAt: Double = 0, autoplay: Bool = true, browserOverride: String? = nil) {
+        if usesDeviceOutput {
+            requestDevicePlayback(of: track, startAt: startAt, autoplay: autoplay, browserOverride: browserOverride)
+            return
+        }
         guard let backend, let castDevice = selectedDevice else { return }
         authenticationRequest = nil
         generation += 1
         let requestGeneration = generation
         pendingResume = startAt > 0 ? (requestGeneration, startAt) : nil
+        playbackAutoplay = autoplay
         recordResume(track.id, at: startAt, persist: true)
         let device = castDevice.name
         let host = castDevice.host
@@ -746,7 +967,7 @@ final class PlayerModel {
         #endif
         hasSession = true
         activeTrack = track
-        currentTime = 0
+        currentTime = startAt
         duration = 0
         configureLocalPlayer(for: track)
         phase = .connecting
@@ -785,6 +1006,8 @@ final class PlayerModel {
                     "source": .string(source),
                     "title": .string(track.title),
                     "startTimeout": .number(20),
+                    "startAt": .number(startAt),
+                    "autoplay": .boolean(autoplay),
                 ]
                 #if APP_STORE
                 if let nativeType {
@@ -815,6 +1038,13 @@ final class PlayerModel {
         targetPhase: PlayerPhase? = nil,
         detail: String? = nil
     ) {
+        if usesDeviceOutput {
+            guard hasSession else { return }
+            if command == "pause" { devicePlayer?.pause(); localPlayer?.pause(); phase = .paused }
+            if command == "resume" { devicePlayer?.resume() }
+            if let detail { statusDetail = detail }
+            return
+        }
         guard let backend, hasSession else { return }
         let requestGeneration = generation
         var payload = fields
@@ -842,7 +1072,7 @@ final class PlayerModel {
             return
         }
         if event.event == "serviceReady" {
-            if devices.isEmpty && !hasSession { statusDetail = "Cast service ready" }
+            if devices.isEmpty && !hasSession && !usesDeviceOutput { statusDetail = "Cast service ready" }
             return
         }
         guard event.generation == generation else { return }
@@ -860,6 +1090,9 @@ final class PlayerModel {
             }
             configureOnlinePlayers(audio: event.localAudioURL, video: event.localVideoURL)
             updateTimes(event)
+            if usesDeviceOutput, let source = event.localAudioURL, let url = URL(string: source) {
+                startDevicePlayer(url: url, generation: generation)
+            }
         case "authenticationRequired":
             let track = activeTrack
             hasSession = false
@@ -887,13 +1120,17 @@ final class PlayerModel {
             updateTimes(event)
             switch event.state {
             case "PLAYING":
+                playbackAutoplay = true
                 synchronizeLocalPlayer(to: event.currentTime ?? currentTime, force: true)
                 localPlayer?.play()
                 if localAudioEnabled { localAudioPlayer?.play() }
                 phase = .playing
                 statusDetail = "Casting to \(selectedDeviceName)"
                 applyPendingResume()
-            case "PAUSED": localPlayer?.pause(); localAudioPlayer?.pause(); phase = .paused
+            case "PAUSED":
+                playbackAutoplay = false
+                pendingResume = nil
+                localPlayer?.pause(); localAudioPlayer?.pause(); phase = .paused
             case "BUFFERING": phase = .connecting
             default: break
             }
@@ -903,6 +1140,8 @@ final class PlayerModel {
             applyPendingResume()
             if pendingResume == nil, let activeTrack { recordResume(activeTrack.id, at: currentTime) }
         case "completed":
+            devicePlayer?.stop()
+            devicePlayer = nil
             #if APP_STORE
             nativeMediaServer?.close()
             nativeMediaServer = nil
@@ -920,6 +1159,12 @@ final class PlayerModel {
                 if sleepTimer == .endOfTrack { finishSleepTimer() } else { playNext(after: finished) }
             }
         case "failed":
+            if usesDeviceOutput {
+                finishDevicePlayback(error: event.message ?? "Audio playback failed")
+                return
+            }
+            devicePlayer?.stop()
+            devicePlayer = nil
             #if APP_STORE
             nativeMediaServer?.close()
             nativeMediaServer = nil
@@ -981,7 +1226,7 @@ final class PlayerModel {
             return
         }
         let player = AVPlayer(url: url)
-        player.isMuted = !localAudioEnabled
+        player.isMuted = usesDeviceOutput || !localAudioEnabled
         player.allowsExternalPlayback = false
         localPlayer = player
     }
@@ -1013,9 +1258,9 @@ final class PlayerModel {
         if let source = video ?? audio, let url = URL(string: source) {
             localPlayer = AVPlayer(url: url)
             localPlayer?.allowsExternalPlayback = false
-            localPlayer?.isMuted = video != nil || !localAudioEnabled
+            localPlayer?.isMuted = usesDeviceOutput || video != nil || !localAudioEnabled
         }
-        if localAudioEnabled, let onlineAudioURL {
+        if !usesDeviceOutput, localAudioEnabled, let onlineAudioURL {
             localAudioPlayer = AVPlayer(url: onlineAudioURL)
             localAudioPlayer?.allowsExternalPlayback = false
         }
@@ -1050,10 +1295,10 @@ final class PlayerModel {
         let tracks = playlist.map { RemoteTrack(id: $0.id.uuidString, title: $0.title, selected: $0.id == selectedTrackID) }
         let state = RemoteState(
             title: displayedTrack?.title ?? "Ready to play", detail: statusDetail,
-            speaker: selectedDeviceName, playing: phase == .playing,
+            speaker: outputName, playing: phase == .playing,
             position: currentTime.isFinite ? currentTime : 0,
             duration: duration.isFinite ? duration : 0, volume: volume,
-            macAudio: localAudioEnabled, tracks: tracks,
+            macAudio: localAudioEnabled && !usesDeviceOutput, tracks: tracks,
             playlists: library.playlists.map {
                 RemotePlaylist(id: $0.id.uuidString, name: $0.name, current: $0.id == library.currentID)
             },

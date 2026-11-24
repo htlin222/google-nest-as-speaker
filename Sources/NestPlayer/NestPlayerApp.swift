@@ -8,6 +8,13 @@ struct NestPlayerApp: App {
     @State private var model: PlayerModel
 
     init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--audio-output-smoke") {
+            AudioOutputSmoke.start(arguments: ProcessInfo.processInfo.arguments)
+            _model = State(initialValue: PlayerModel(preview: true))
+            return
+        }
+        #endif
         #if DEBUG && APP_STORE
         let arguments = ProcessInfo.processInfo.arguments
         let verifyLAN = arguments.contains("--service-network-smoke")
@@ -21,7 +28,13 @@ struct NestPlayerApp: App {
             return
         }
         #endif
-        _model = State(initialValue: PlayerModel())
+        let player = PlayerModel()
+        let launchArguments = ProcessInfo.processInfo.arguments
+        if let index = launchArguments.firstIndex(of: "--audio-output"), launchArguments.indices.contains(index + 1) {
+            do { try player.selectAudioOutput(named: launchArguments[index + 1]) }
+            catch { player.phase = .failed(error.localizedDescription); player.statusDetail = error.localizedDescription }
+        }
+        _model = State(initialValue: player)
     }
 
     var body: some Scene {

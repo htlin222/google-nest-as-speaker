@@ -68,7 +68,7 @@ struct ContentView: View {
                         ContentUnavailableView(
                             "No tracks",
                             systemImage: "music.note.list",
-                            description: Text("Add audio or video files to start a Cast playlist")
+                            description: Text("Add audio or video files to start a playlist")
                         )
                     }
                 }
@@ -375,7 +375,11 @@ struct ContentView: View {
 
     private var volumeSection: some View {
         VStack(spacing: 12) {
-            Toggle(
+            if model.usesDeviceOutput {
+                Text("Other apps keep their current audio output.")
+                    .font(.caption)
+            } else {
+                Toggle(
                 "Mac audio",
                 isOn: Binding(
                     get: { model.localAudioEnabled },
@@ -384,6 +388,7 @@ struct ContentView: View {
             )
             .toggleStyle(.switch)
             .help("Off by default. Turn on to hear audio from both this Mac and the Cast speaker.")
+            }
 
             HStack(spacing: 10) {
                 Image(systemName: model.volume == 0 ? "speaker.slash.fill" : "speaker.fill")
@@ -394,30 +399,44 @@ struct ContentView: View {
                     ),
                     in: 0...100
                 )
-                Image(systemName: "hifispeaker.2.fill")
+                Image(systemName: model.usesDeviceOutput ? "speaker.wave.2.fill" : "hifispeaker.2.fill")
             }
         }
         .foregroundStyle(.secondary)
         .frame(maxWidth: 340)
-        .disabled(model.selectedDevice == nil)
-        .accessibilityLabel("Audio output and Cast speaker volume")
+        .disabled(model.usesDeviceOutput ? model.selectedAudioOutput == nil : model.selectedDevice == nil)
+        .accessibilityLabel(model.usesDeviceOutput ? "Nest Player volume" : "Cast speaker volume")
     }
 
     @ToolbarContentBuilder
     private var deviceToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Picker(
-                "Speaker",
+                "Audio output",
                 selection: Binding(
-                    get: { model.selectedDeviceName },
-                    set: { model.selectDevice($0) }
+                    get: { model.outputSelection },
+                    set: { model.selectOutput($0) }
                 )
             ) {
-                if model.devices.isEmpty {
-                    Text("No speakers").tag(model.selectedDeviceName)
-                } else {
+                if model.usesDeviceOutput && model.selectedAudioOutput == nil {
+                    Text("Disconnected audio device").tag(model.outputSelection)
+                }
+                Section("Bluetooth") {
+                    ForEach(model.audioOutputs.filter(\.isBluetooth)) { device in
+                        Text(device.name).tag("audio:" + device.id)
+                    }
+                }
+                Section("Mac audio devices") {
+                    ForEach(model.audioOutputs.filter { !$0.isBluetooth }) { device in
+                        Text(device.name).tag("audio:" + device.id)
+                    }
+                }
+                Section("Google Cast") {
+                    if model.devices.isEmpty && !model.usesDeviceOutput {
+                        Text("Choose audio output").tag(model.outputSelection)
+                    }
                     ForEach(model.devices) { device in
-                        Text(device.name).tag(device.name)
+                        Text(device.name).tag("cast:" + device.name)
                     }
                 }
             }
@@ -427,7 +446,7 @@ struct ContentView: View {
             Button { model.refreshDevices() } label: {
                 Image(systemName: "dot.radiowaves.left.and.right")
             }
-            .help("Find Cast speakers")
+            .help("Refresh audio outputs and find Cast speakers")
 
             Button { showAlarms = true } label: {
                 Label("Alarms", systemImage: model.nextAlarm() == nil ? "alarm" : "alarm.fill")

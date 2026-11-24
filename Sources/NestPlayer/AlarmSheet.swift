@@ -15,7 +15,7 @@ struct AlarmSheet: View {
                 ContentUnavailableView(
                     "No alarms",
                     systemImage: "alarm",
-                    description: Text("Start a playlist on \(model.selectedDeviceName) at a set time.")
+                    description: Text("Start a playlist on \(model.outputName) at a set time.")
                 )
                 .frame(height: 160)
             } else {

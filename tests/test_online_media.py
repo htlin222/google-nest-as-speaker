@@ -69,6 +69,138 @@ class ExtractionTests(unittest.TestCase):
 
 
 class RelayTests(unittest.TestCase):
+    def test_plain_get_and_head_work_with_a_cdn_that_requires_ranges(self) -> None:
+        for upstream_status, content_range, expected_status in (
+            (206, "bytes 0-9/10", 200),
+            (200, None, 200),
+            (206, "bytes 0-4/10", 502),
+        ):
+            with self.subTest(upstream_status=upstream_status, content_range=content_range):
+                seen = []
+
+                class Upstream(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *_args):
+                        pass
+
+                    def do_GET(self):
+                        seen.append(self.headers.get("Range"))
+                        status = upstream_status if self.headers.get("Range") == "bytes=0-" else 567
+                        self.send_response(status)
+                        if content_range:
+                            self.send_header("Content-Range", content_range)
+                        self.send_header("Content-Length", "10")
+                        self.end_headers()
+                        self.wfile.write(b"0123456789")
+
+                upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+                thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with tempfile.TemporaryDirectory() as temporary:
+                        media = {"audio": {
+                            "url": f"http://127.0.0.1:{upstream.server_address[1]}/audio",
+                            "identity": "test:full", "contentType": "audio/mp4",
+                        }}
+                        with online_media.OnlineRelay(media, Path(temporary), threading.Event()) as relay:
+                            published = threading.Event()
+                            original_prune = relay.prune
+                            def cache_published():
+                                original_prune()
+                                published.set()
+                            relay.prune = cache_published
+                            for _ in range(2):
+                                response = requests.get(relay.url("audio"), timeout=3)
+                                self.assertEqual(response.status_code, expected_status)
+                                if expected_status == 200:
+                                    self.assertEqual(response.content, b"0123456789")
+                                    self.assertNotIn("Content-Range", response.headers)
+                                    self.assertTrue(published.wait(2))
+                            head = requests.head(relay.url("audio"), timeout=3)
+                            self.assertEqual(head.status_code, expected_status)
+                            self.assertEqual(head.content, b"")
+                            if expected_status == 200:
+                                self.assertEqual(head.headers["Content-Length"], "10")
+                        self.assertTrue(seen)
+                        self.assertTrue(all(value == "bytes=0-" for value in seen))
+                        if expected_status == 200:
+                            self.assertEqual(len(seen), 1)  # GET and HEAD can reuse the whole cached file.
+                finally:
+                    upstream.shutdown()
+                    upstream.server_close()
+                    thread.join()
+
+    def test_audio_preflight_reports_upstream_denial_without_private_details(self) -> None:
+        class Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                media = {"site": "YouTube", "audio": {
+                    "url": f"http://127.0.0.1:{upstream.server_address[1]}/signed-secret",
+                    "identity": "test:denied", "contentType": "audio/mp4",
+                    "headers": {"Cookie": "sensitive-cookie"},
+                }}
+                with online_media.OnlineRelay(media, Path(temporary), threading.Event()) as relay:
+                    with self.assertRaises(online_media.OnlineError) as raised:
+                        relay.validate_audio()
+                self.assertIn("YouTube", str(raised.exception))
+                self.assertIn("HTTP 403", str(raised.exception))
+                self.assertNotIn("signed-secret", str(raised.exception))
+                self.assertNotIn("sensitive-cookie", str(raised.exception))
+                self.assertFalse(raised.exception.authentication)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+            thread.join()
+
+    def test_audio_preflight_reads_only_a_probe_and_closes_the_response(self) -> None:
+        for status in (200, 206):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                media = {"site": "YouTube", "audio": {
+                    "url": "https://example.com/signed-secret", "identity": "test:ok",
+                    "contentType": "audio/mp4", "headers": {"Referer": "https://www.youtube.com/"},
+                }}
+                with mock.patch.object(online_media.requests, "get") as get:
+                    response = get.return_value.__enter__.return_value
+                    response.status_code = status
+                    response.iter_content.return_value = iter([b"x"])
+                    with online_media.OnlineRelay(media, Path(temporary), threading.Event()) as relay:
+                        relay.validate_audio()
+                    self.assertEqual(get.call_args.kwargs["headers"]["Range"], "bytes=0-0")
+                    self.assertEqual(get.call_args.kwargs["headers"]["Referer"], "https://www.youtube.com/")
+                    self.assertTrue(get.call_args.kwargs["stream"])
+                    response.iter_content.assert_called_once_with(1)
+                    get.return_value.__exit__.assert_called_once()
+
+    def test_audio_preflight_sanitizes_network_errors_and_rejects_empty_audio(self) -> None:
+        for failure in (requests.ConnectionError("https://private.invalid/signed-secret"), None):
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as temporary:
+                media = {"site": "YouTube", "audio": {
+                    "url": "https://example.com/signed-secret", "identity": "test:failed",
+                    "contentType": "audio/mp4",
+                }}
+                with mock.patch.object(online_media.requests, "get") as get:
+                    if failure:
+                        get.side_effect = failure
+                    else:
+                        response = get.return_value.__enter__.return_value
+                        response.status_code = 206
+                        response.iter_content.return_value = iter([])
+                    with online_media.OnlineRelay(media, Path(temporary), threading.Event()) as relay:
+                        with self.assertRaises(online_media.OnlineError) as raised:
+                            relay.validate_audio()
+                    self.assertNotIn("signed-secret", str(raised.exception))
+                    self.assertIn("YouTube", str(raised.exception))
+
     def test_forwards_ranges_and_private_headers_and_reuses_completed_cache(self) -> None:
         requests_seen = []
 
@@ -96,11 +228,18 @@ class RelayTests(unittest.TestCase):
                     "headers": {"Cookie": "sensitive-cookie", "Referer": "https://www.bilibili.com/"},
                 }}
                 with online_media.OnlineRelay(media, cache, threading.Event()) as relay:
+                    published = threading.Event()
+                    original_prune = relay.prune
+                    def cache_published():
+                        original_prune()
+                        published.set()
+                    relay.prune = cache_published
                     for _ in range(2):
                         response = requests.get(relay.url("audio"), headers={"Range": "bytes=2-5"}, timeout=3)
                         self.assertEqual(response.status_code, 206)
                         self.assertEqual(response.content, b"2345")
                         self.assertEqual(response.headers["Content-Range"], "bytes 2-5/10")
+                        self.assertTrue(published.wait(2))
                     self.assertEqual(requests.get(relay.url("audio").rsplit("/", 2)[0] + "/not-authorized", timeout=3).status_code, 404)
                 self.assertEqual(len(requests_seen), 1)
                 self.assertEqual(requests_seen[0]["Range"], "bytes=2-5")

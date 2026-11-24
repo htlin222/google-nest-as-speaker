@@ -176,6 +176,30 @@ class PlaybackOwnershipTests(unittest.TestCase):
         self.assertEqual(events[-1][0], "failed")
         self.assertEqual(controller.stop_calls, 1)
 
+    def test_cast_load_includes_exact_position_and_paused_intent(self) -> None:
+        service, _ = self.service()
+        cast = mock.Mock()
+        service.ensure_cast = mock.Mock(return_value=cast)
+        service.monitor_owned_playback = mock.Mock()
+        service.playback_worker({"source": "https://example.com/audio.mp3", "startAt": 3.25, "autoplay": False}, 6, threading.Event())
+        self.assertEqual(cast.media_controller.play_media.call_args.kwargs["current_time"], 3.25)
+        self.assertFalse(cast.media_controller.play_media.call_args.kwargs["autoplay"])
+        self.assertTrue(service.monitor_owned_playback.call_args.kwargs["start_paused"])
+
+    def test_an_owned_paused_start_does_not_timeout_while_waiting_for_resume(self) -> None:
+        service, events = self.service()
+        controller = _FakeController([_FakeStatus("PAUSED", "owned", 7)])
+        cancel = threading.Event()
+        timer = threading.Timer(0.4, cancel.set)
+        timer.start()
+        try:
+            service.monitor_owned_playback(controller, "owned", 3, cancel, 0.01, start_paused=True)
+        finally:
+            timer.cancel()
+        self.assertIn("state", [event for event, _ in events])
+        self.assertNotIn("failed", [event for event, _ in events])
+        self.assertEqual(controller.stop_calls, 0)
+
     def test_stale_receiver_session_is_not_accepted(self) -> None:
         service, events = self.service()
         controller = _FakeController([_FakeStatus("PLAYING", "someone-else", 4)])
@@ -224,6 +248,63 @@ class PlaybackOwnershipTests(unittest.TestCase):
         service.generation = 10
         service.start_playback({"generation": 9, "source": "/unused", "device": "unused"})
         self.assertIsNone(service.playback_thread)
+
+    def test_denied_website_audio_never_starts_cast_and_discards_resolved_url(self) -> None:
+        service, events = self.service()
+        cast = mock.Mock()
+        service.ensure_cast = mock.Mock(return_value=cast)
+        source = "https://www.youtube.com/watch?v=test"
+        key = (source, None)
+        service.resolved_online[key] = (time.monotonic(), {"site": "YouTube", "audio": {}})
+        with mock.patch.object(nest_speaker, "OnlineRelay") as relay_class:
+            relay = relay_class.return_value.__enter__.return_value
+            relay.validate_audio.side_effect = nest_speaker.OnlineError("YouTube refused the audio stream (HTTP 403).")
+            service.playback_worker({"source": source}, 2, threading.Event())
+        cast.media_controller.play_media.assert_not_called()
+        self.assertNotIn(key, service.resolved_online)
+        self.assertEqual(events[-1], ("failed", {"generation": 2, "message": "YouTube refused the audio stream (HTTP 403).", "site": "YouTube"}))
+        self.assertNotIn("casting", [event for event, _ in events])
+
+    def test_device_website_session_keeps_relay_alive_without_a_cast_connection(self) -> None:
+        service, events = self.service()
+        service.ensure_cast = mock.Mock(side_effect=AssertionError("Device playback must not connect to Cast"))
+        source = "https://www.bilibili.com/video/BVtest"
+        service.resolved_online[(source, None)] = (time.monotonic(), {
+            "title": "Example", "site": "Bilibili", "audio": {"contentType": "audio/mp4"},
+        })
+        cancel = threading.Event()
+        ready = threading.Event()
+        original_emit = service.emit
+        def emit(event, **fields):
+            original_emit(event, **fields)
+            if event == "onlineReady": ready.set()
+        service.emit = emit
+        with mock.patch.object(nest_speaker, "OnlineRelay") as relay_class:
+            relay = relay_class.return_value.__enter__.return_value
+            relay.url.side_effect = lambda kind, host="127.0.0.1": "http://127.0.0.1/audio" if kind == "audio" else None
+            worker = threading.Thread(target=service.playback_worker, args=({"source": source, "output": "device"}, 3, cancel))
+            worker.start()
+            try:
+                self.assertTrue(ready.wait(2))
+                self.assertTrue(worker.is_alive())
+                relay_class.return_value.__exit__.assert_not_called()
+                self.assertNotIn("casting", [event for event, _ in events])
+            finally:
+                cancel.set()
+                worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            relay_class.return_value.__exit__.assert_called_once()
+        service.ensure_cast.assert_not_called()
+
+    def test_stopping_a_device_relay_does_not_stop_an_unrelated_cast_session(self) -> None:
+        service, _ = self.service()
+        service.cast = mock.Mock()
+        service.playback_thread = mock.Mock()
+        service.playback_thread.is_alive.return_value = False
+        service.playback_output = "device"
+        service.stop_playback(4)
+        self.assertTrue(service.stop_event.is_set())
+        service.cast.media_controller.stop.assert_not_called()
 
     def test_fresh_probe_does_not_treat_occupied_or_other_receivers_as_idle(self) -> None:
         for app_id, statuses, expected in [

@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -238,6 +239,30 @@ class OnlineRelay:
             return None
         return f"http://{host}:{self.server.server_address[1]}{self.prefix}{kind}"
 
+    def validate_audio(self) -> None:
+        """Read one byte before Cast starts; a resolved URL may still return 403."""
+        if self.cancel.is_set():
+            raise OnlineError("Website loading cancelled.")
+        resource = self.media["audio"]
+        site = self.media.get("site") or "Website"
+        headers = dict(resource.get("headers") or {})
+        headers.update({"Range": "bytes=0-0", "Accept-Encoding": "identity"})
+        # A streaming context closes even when the CDN ignores the byte range.
+        # https://requests.readthedocs.io/en/latest/user/advanced/#body-content-workflow
+        try:
+            with requests.get(resource["url"], headers=headers, stream=True, timeout=(8, 15)) as response:
+                if response.status_code not in {200, 206}:
+                    raise OnlineError(
+                        f"{site} refused the audio stream (HTTP {response.status_code}). "
+                        "Retry or choose another video; website verification or an app update may be required."
+                    )
+                if not next(response.iter_content(1), b""):
+                    raise OnlineError(f"{site} returned an empty audio stream. Retry or choose another video.")
+        except requests.RequestException:
+            raise OnlineError(f"Could not read the {site} audio stream. Check your Internet connection and retry.") from None
+        if self.cancel.is_set():
+            raise OnlineError("Website loading cancelled.")
+
     def respond(self, handler: http.server.BaseHTTPRequestHandler, *, head: bool) -> None:
         resource = self.resources.get(handler.path)
         if not resource or self.cancel.is_set():
@@ -265,8 +290,9 @@ class OnlineRelay:
 
         request_headers = dict(resource.get("headers") or {})
         request_headers["Accept-Encoding"] = "identity"
-        if range_header:
-            request_headers["Range"] = range_header
+        # Nest starts with a plain GET, but some CDNs (including Bilibili) reject
+        # requests without Range. Ask for the whole resource from byte zero.
+        request_headers["Range"] = range_header or "bytes=0-"
         partial = self.cache / f".{key}.{secrets.token_hex(6)}.partial"
         headers_sent = False
         try:
@@ -274,11 +300,24 @@ class OnlineRelay:
                 headers = {name: response.headers[name] for name in (
                     "Content-Length", "Content-Range", "Accept-Ranges",
                 ) if name in response.headers}
+                status = response.status_code
+                if not range_header and status == 206:
+                    # A plain GET must receive a complete representation, not a
+                    # silently truncated partial response. RFC 9110 section 15.3.7.
+                    # https://httpwg.org/specs/rfc9110.html#status.206
+                    entire = re.fullmatch(r"bytes 0-(\d+)/(\d+)", headers.get("Content-Range", ""))
+                    if (not entire or int(entire[1]) + 1 != int(entire[2])
+                            or int(headers.get("Content-Length", entire[2])) != int(entire[2])):
+                        handler.send_error(502, "The website returned an incomplete media stream")
+                        return
+                    status = 200
+                    headers.pop("Content-Range")
+                    headers["Content-Length"] = entire[2]
                 headers["Content-Type"] = resource["contentType"]
                 if "Content-Length" not in headers:
                     headers["Connection"] = "close"
                     handler.close_connection = True
-                handler.send_response(response.status_code)
+                handler.send_response(status)
                 for name, value in headers.items():
                     handler.send_header(name, value)
                 handler.end_headers()
@@ -286,7 +325,7 @@ class OnlineRelay:
                 if head:
                     return
                 written = 0
-                cacheable = response.status_code in {200, 206}
+                cacheable = status in {200, 206}
                 with partial.open("wb") as cache_body:
                     for chunk in response.iter_content(64 * 1024):
                         if self.cancel.is_set():
@@ -302,7 +341,7 @@ class OnlineRelay:
                     headers["Content-Length"] = str(written)
                     partial.replace(body_path)
                     # Only response shape is persisted, never CDN URLs or headers with cookies.
-                    metadata_path.write_text(json.dumps({"status": response.status_code, "headers": headers}))
+                    metadata_path.write_text(json.dumps({"status": status, "headers": headers}))
                     self.prune()
         except (OSError, requests.RequestException, ValueError):
             if not headers_sent:

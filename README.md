@@ -90,6 +90,14 @@ shasum -a 256 -c Nest-Player-0.3.1-macOS-arm64.zip.sha256
 
 ## What you can do with it
 
+- **Independent Bluetooth output:** choose a connected speaker or headphones in
+  **Audio output**. Only Nest Player uses that device; other apps keep the macOS
+  output, so children's audio can play on a Bluetooth speaker while you use
+  headphones. Device disconnection stops playback until you reconnect and play
+  again. The volume slider adjusts this player's gain, not the system volume.
+- **Keep your place when changing outputs:** switching devices keeps the active
+  track, position and playing/paused state. Native devices re-route the existing
+  player; a Cast switch may buffer while loading at the saved position.
 - **Study or recitation audio:** keep a "Poems" playlist next to "Music" and
   "Kids' stories". Switch between them and each picks up at the same track and
   second where you stopped — even after quitting the app.
@@ -376,6 +384,10 @@ optional future Cloudflare Worker + local-agent design.
 - **Preparing audio:** install FFmpeg and FFprobe with `brew install ffmpeg`.
   Video extraction or first-time conversion depends on file size; cached audio
   is reused on subsequent plays.
+- **Website audio fails:** the app checks audio access before starting Cast and
+  reports upstream HTTP errors. A YouTube 403 can persist even after resolving
+  the video; retry or choose another video. The relay supplies an open byte
+  range for receivers that omit it, since some CDNs reject plain media requests.
 - **Mac is silent:** this is the default. Enable **Mac audio** for dual output.
 - **Alarm didn't play:** the app must be open and the Mac awake at alarm time;
   check that the alarm is switched on and that nothing else was already playing.
